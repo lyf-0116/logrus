@@ -44,6 +44,16 @@ type Logger struct {
 	// Used to sync writing to the log. Locking is enabled by Default
 	mu mutexWrap
 
+	// emitMu serializes the ordering-sensitive section of a log emission:
+	// stamping the entry time and synchronously firing the hook chain (which
+	// includes hook-owned sinks such as the daily audit file). Holding it
+	// across that section makes the order in which entries are stamped and
+	// handed to downstream sinks identical, so concurrent producers cannot
+	// produce file lines whose order contradicts their embedded timestamps.
+	// It is intentionally separate from mu: hooks format entries through
+	// Entry.Bytes, which takes mu, and mu also guards the main output write.
+	emitMu sync.Mutex
+
 	// Reusable empty entry
 	entryPool sync.Pool
 

@@ -312,10 +312,6 @@ func (entry *Entry) log(level Level, panicAfter bool, msg string) {
 	newEntry := entry.dup()
 	newEntry.Data = maps.Clone(entry.Data)
 
-	if newEntry.Time.IsZero() {
-		newEntry.Time = time.Now()
-	}
-
 	newEntry.Level = level
 	newEntry.Message = msg
 
@@ -334,7 +330,7 @@ func (entry *Entry) log(level Level, panicAfter bool, msg string) {
 	// Entry and may mutate it, but that does not affect which hooks are
 	// fired for this event.
 	hooks := logger.hooksForLevel(level)
-	newEntry.fireHooks(hooks)
+	newEntry.stampAndFireHooks(logger, hooks)
 
 	buffer := bufPool.Get()
 	defer func() {
@@ -354,6 +350,22 @@ func (entry *Entry) log(level Level, panicAfter bool, msg string) {
 	}
 }
 
+// stampAndFireHooks assigns the event timestamp and runs the synchronous hook
+// chain inside one ordered critical section. The stamp is taken while holding
+// the same lock that serializes hook dispatch, so the timestamp embedded in a
+// record and the order in which hook-owned sinks (such as the daily audit
+// file) persist lines agree under concurrency. The lock is released as soon
+// as the chain returns; a panic from a hook still releases it via defer so a
+// recovered logger remains usable.
+func (entry *Entry) stampAndFireHooks(logger *Logger, hooks []Hook) {
+	logger.emitMu.Lock()
+	defer logger.emitMu.Unlock()
+	if entry.Time.IsZero() {
+		entry.Time = time.Now()
+	}
+	entry.fireHooks(hooks)
+}
+
 func (entry *Entry) getBufferPool() (pool BufferPool) {
 	if entry.Logger.BufferPool != nil {
 		return entry.Logger.BufferPool
@@ -362,11 +374,10 @@ func (entry *Entry) getBufferPool() (pool BufferPool) {
 }
 
 func (entry *Entry) fireHooks(hooks []Hook) {
-	for _, hook := range hooks {
-		if err := hook.Fire(entry); err != nil {
-			_, _ = fmt.Fprintln(os.Stderr, "Failed to fire hook:", err)
-			return
-		}
+	// A failing hook must not stop the remaining sibling hooks; fireHookChain
+	// runs the whole chain and joins every error for the diagnostic line.
+	if err := fireHookChain(hooks, entry); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, "Failed to fire hook:", err)
 	}
 }
 
